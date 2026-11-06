@@ -29,4 +29,3 @@ export RUSTUP_HOME=$XDG_CONFIG_HOME/rustup
 [ -d "$CARGO_HOME/bin" ] && PATH="$PATH:$CARGO_HOME/bin"
 
 export WALLPAPER=$HOME/.local/share/bg
-changeWallpaper
