@@ -28,15 +28,5 @@ export CARGO_HOME=$XDG_CONFIG_HOME/cargo
 export RUSTUP_HOME=$XDG_CONFIG_HOME/rustup
 [ -d "$CARGO_HOME/bin" ] && PATH="$PATH:$CARGO_HOME/bin"
 
-export NODEJS_HOME=/opt/node
-[ -d "$NODEJS_HOME/bin" ] && PATH=$NODEJS_HOME/bin:$PATH
-
-export GRADLE_HOME=/opt/gradle/current
-if [ ! -d "$GRADLE_HOME/bin" ]; then
-    echo "WARN: $GRADLE_HOME/bin not found. Create symlink to current gradle's bin."
-else
-    export PATH=$GRADLE_HOME/bin:$PATH
-fi
-
 export WALLPAPER=$HOME/.local/share/bg
 changeWallpaper
