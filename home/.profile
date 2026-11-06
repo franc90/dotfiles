@@ -22,10 +22,21 @@ export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CACHE_HOME="$HOME/.cache"
 
 # set PATH so it includes user's private bin if it exists
-[ -d "$HOME/.local/bin" ] && PATH="$HOME/.local/bin:$PATH"
+if [ -d "$HOME/.local/bin" ]; then
+    case ":${PATH-}:" in
+        *:"$HOME/.local/bin":*) ;;
+        *) PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
+    esac
+fi
 
 export CARGO_HOME=$XDG_CONFIG_HOME/cargo
 export RUSTUP_HOME=$XDG_CONFIG_HOME/rustup
-[ -d "$CARGO_HOME/bin" ] && PATH="$PATH:$CARGO_HOME/bin"
+if [ -d "$CARGO_HOME/bin" ]; then
+    case ":${PATH-}:" in
+        *:"$CARGO_HOME/bin":*) ;;
+        *) PATH="${PATH:+$PATH:}$CARGO_HOME/bin" ;;
+    esac
+fi
+export PATH
 
 export WALLPAPER=$HOME/.local/share/bg
