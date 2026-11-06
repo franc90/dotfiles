@@ -40,7 +40,10 @@ esac
 
 if [ "$color_prompt" = yes ]; then
     parse_git_branch() {
-        git branch 2> /dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/ (\1)/'
+        local branch
+        branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) ||
+            branch=$(git rev-parse --short HEAD 2>/dev/null) || return 0
+        printf ' (%s)' "$branch"
     }
     PS1="\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[33m\]\$(parse_git_branch)\[\033[00m\] $ "
 else
@@ -92,7 +95,6 @@ export NNN_PLUG='v:imgview'
 # ############### Others ###############
 # How display man
 export MANPAGER="less -FiRswX"
-export EDITOR='vim'
 
 [ -f /etc/bash_completion.d/fzf ] && source /etc/bash_completion.d/fzf
 [ -f /usr/share/fzf/shell/key-bindings.bash ] && source /usr/share/fzf/shell/key-bindings.bash

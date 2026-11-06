@@ -13,7 +13,7 @@ alias .....="cd ../../../.."
 alias open="xdg-open"
 
 # Pretty print the path
-alias path='echo $PATH | tr -s ":" "\n"'
+alias path='printf "%s\n" "$PATH" | tr ":" "\n"'
 
 alias shutdown='sudo shutdown now'
 #alias poweroff='sudo poweroff'
