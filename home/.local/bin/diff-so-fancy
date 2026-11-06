@@ -371,7 +371,7 @@ unshift @INC, bless \%fatpacked, $class;
   } # END OF FATPACK CODE
 
 
-my $VERSION = "1.4.10";
+my $VERSION = "1.4.14";
 
 #################################################################################
 
@@ -383,12 +383,20 @@ use File::Spec;                                             # For catdir
 use File::Basename;                                         # For dirname
 use Cwd qw(abs_path);                                       # For realpath()
 use lib dirname(abs_path(File::Spec->catdir($0))) . "/lib"; # Add the local lib/ to @INC
+use open ':encoding(UTF-8)';                                # Use UTF-8 when opening files
 use DiffHighlight;
+use Time::Local;
+
+# Everything UTF-8 everywhere
+binmode(STDIN , ":encoding(UTF-8)");
+binmode(STDOUT, ":encoding(UTF-8)");
+binmode(STDERR, ":encoding(UTF-8)");
 
 my $remove_file_add_header     = 1;
 my $remove_file_delete_header  = 1;
 my $clean_permission_changes   = 1;
 my $patch_mode                 = 0;
+my $input_has_ansi             = 0;
 my $manually_color_lines       = 0; # Usually git/hg colorizes the lines, but for raw patches we use this
 my $short_headers              = git_config_boolean("diff-so-fancy.shortHeaders","false");
 my $change_hunk_indicators     = git_config_boolean("diff-so-fancy.changeHunkIndicators","true");
@@ -396,14 +404,19 @@ my $strip_leading_indicators   = git_config_boolean("diff-so-fancy.stripLeadingS
 my $mark_empty_lines           = git_config_boolean("diff-so-fancy.markEmptyLines","true");
 my $use_unicode_dash_for_ruler = git_config_boolean("diff-so-fancy.useUnicodeRuler","true");
 my $ruler_width                = git_config("diff-so-fancy.rulerWidth", undef);
+my $file_name_ruler_shape      = lc(git_config("diff-so-fancy.fileNameRulerShape","box")) eq 'ruler' ? 'ruler' : 'box';
 my $git_strip_prefix           = git_config_boolean("diff.noprefix","false");
+my $do_sem_stuff               = git_config_boolean("diff-so-fancy.semIntegration","false");
 my $has_stdin                  = has_stdin();
+my $osc_metadata_version       = negotiated_osc_version();
 
-my $ansi_regex       = qr/\e\[([0-9]{0,3}(;[0-9]{1,3}){0,10})[mK]/;
-my $ansi_color_regex = qr/(${ansi_regex})?/;
-my $reset_color      = color("reset");
-my $bold             = color("bold");
-my $meta_color       = "";
+my $ansi_regex        = qr/\e\[([0-9]{0,3}(;[0-9]{1,3}){0,10})[mK]/;
+my $ansi_color_regex  = qr/(${ansi_regex})?/;
+my $reset_color       = color("reset");
+my $bold              = color("bold");
+my $meta_color        = "";
+my $add_line_color    = ""; # Placeholder for later
+my $remove_line_color = ""; # Placeholder for later
 
 # Set the diff highlight colors from the config
 init_diff_highlight_colors();
@@ -417,7 +430,20 @@ my $i                 = 0;
 my $in_hunk           = 0;
 my $columns_to_remove = 0;
 my $is_mercurial      = 0;
-my $color_forced      = 0; # Has the color been forced on/off
+# OSC 1717 state: the new-/old-file line counters and the file path, all seeded
+# at each hunk header (osc_seed_hunk) and advanced per content line
+# (osc_for_content_line), plus a flag for hunks we don't annotate. The
+# remaining counters hold how many old-/new-file lines of the hunk are still
+# to come (from the @@ counts, which are exact); they bound the records to the
+# hunk, so that later lines that merely look like content -- submodule log
+# lines, diffstats and indented commit messages in `git log -p` output -- are
+# not tagged with the last hunk's (by then stale) identity.
+my $osc_old_line      = 0;
+my $osc_new_line      = 0;
+my $osc_old_remaining = 0;
+my $osc_new_remaining = 0;
+my $osc_file          = "";
+my $osc_skip_hunk     = 1;
 
 if ($args->{rulerWidth}) {
 	$ruler_width = int($args->{rulerWidth});
@@ -432,14 +458,12 @@ if (defined($args->{shortHeaders})) {
 # this is an option to force it on/off
 if ($args->{color_on}) {
 	$manually_color_lines = 1;
-	$color_forced         = 1;
 } elsif ($args->{color_off}) {
 	$manually_color_lines = 0;
-	$color_forced         = 1;
 }
 
 if ($args->{debug}) {
-	show_debug_info();
+	log_debug_info();
 }
 
 # We only process ARGV if we don't have STDIN
@@ -468,6 +492,23 @@ if (!$has_stdin) {
 # to do_dsf_stuff() to convert the diff to human readable d-s-f output and add
 # appropriate fanciness
 
+# If we're in debug mode we want to log the chunks we see
+if ($args->{debug}) {
+	debug_log("-------------- Config -------------");
+	debug_log("Manually color : $manually_color_lines");
+	debug_log("Strip leading  : $strip_leading_indicators");
+	debug_log("Mark empty     : $mark_empty_lines");
+	debug_log("Ruler width    : $ruler_width");
+}
+
+# Announce protocol support as the first output: a version-only OSC 1717 record
+# (the handshake). It lets a host probe diff-so-fancy on an empty diff — which emits
+# no per-line records — and tell "speaks the protocol" apart from "unsupported
+# pager". See diff-line-metadata-osc-spec.md §4.4.
+if ($osc_metadata_version) {
+	print "\e]1717;${osc_metadata_version}\e\\";
+}
+
 my @lines;
 local $DiffHighlight::line_cb = sub {
 	push(@lines,@_);
@@ -475,21 +516,31 @@ local $DiffHighlight::line_cb = sub {
 	# Wait until we have enough lines to process, then divide up into safe
 	# parseable chunks and have d-s-f do it's magic
 	if (@lines > 100) {
+
 		my @chunks = get_diff_chunks(\@lines);
-		@lines     = ();
+
+		# Leave the last chunk in @lines so we do not miss lines on a split.
+		my $last_chunk = pop(@chunks) // [];
+		@lines         = @$last_chunk;
 
 		foreach my $chunk (@chunks) {
 			do_dsf_stuff($chunk);
+		}
+
+		# If after processing chunks there are still a lot of lines left
+		# we process immediately. This may happen in a big `git log` or
+		# `git show` where there are NOT small defined chunks
+		if (@lines > 100) {
+			do_dsf_stuff(\@lines);
+			@lines = ();
 		}
 	}
 };
 
 my $line_count = 0;
 while (my $line = <STDIN>) {
-	# If the very first line of the diff doesn't start with ANSI color we're assuming
-	# it's a raw patch file, and we have to color the added/removed lines ourself
-	if (!$color_forced && $line_count == 0 && !starts_with_ansi($line)) {
-		$manually_color_lines = 1;
+	if (!$input_has_ansi && $line =~ /$ansi_regex/) {
+		$input_has_ansi = 1;
 	}
 
 	my $ok = DiffHighlight::handle_line($line);
@@ -513,20 +564,36 @@ sub do_dsf_stuff {
 	my $input     = shift();
 	my $chunk_str = join("", @$input); # Store the full chunk text for lookbacks
 
-	# If we're in debug mode we want to log the chunks we see
-	if ($args->{debug}) { log_chunks($input); }
-
-	# FIXME: There is a scenario where there are FIVE diff header lines
-	# I'm not sure if we need to account for that or not. Unit tests pass so... bees?
+	# git requires interactive.diffFilter output to stay 1:1 with input. Add/delete
+	# with content have 3 header lines (not 4) but still need balancing; empty ones (no @@) don't.
 	my $cnt = count_git_header_lines(@$input);
-	if ($cnt == 4) {
+	if ($cnt == 4 || ($cnt == 3 && grep { /^${ansi_color_regex}@@/ } @$input)) {
 		$patch_mode    = 1;
 		$short_headers = 0; # shortHeaders has to be off in --patch mode
+	} else {
+		$patch_mode    = 0;
+	}
+
+	# If we don't see ANY ANSI in the input we enable manual coloring mode
+	if (!$args->{color_off} && !$input_has_ansi) {
+		$manually_color_lines = 1;
+
+		# If we're manually coloring, we load the colors here so they're
+		# available globally
+		$add_line_color    = get_config_color("add_line");
+		$remove_line_color = get_config_color("remove_line");
+	} else {
+		$manually_color_lines = 0;
 	}
 
 	# Calculate the context lines for this chunk
 	my $context_lines = calculate_context_lines(@$input);
 	my $git_show_mode = 0;
+
+	# If we're in debug mode we want to log the chunks we see
+	if ($args->{debug}) {
+		log_chunks($input);
+	}
 
 	#print STDERR "START -------------------------------------------------\n";
 	#print STDERR join("",@$input);
@@ -576,7 +643,7 @@ sub do_dsf_stuff {
 			if ($file_1 && $file_2) {
 				my $str = $meta_color . file_change_string($file_1,$file_2) . "\n";
 
-				draw_ruler($str, $ruler_shape, $meta_color);
+				draw_ruler($str, $ruler_shape, $meta_color, osc_file_header_record($file_1, $file_2));
 			}
 		#########################
 		# Look for the filename #
@@ -590,15 +657,22 @@ sub do_dsf_stuff {
 				$is_mercurial = 1;
 				$meta_color   = get_config_color("meta");
 
-				$last_file_seen = basename($3 || "");
+				$last_file_seen = sanitize_display(basename($3 || ""));
 			# Git looks like: diff --git a/diff-so-fancy b/diff-so-fancy
 			} elsif ($extra =~ m/--git/) {
-				# Note file may contains spaces
-				my ($a_file, $b_file) = $extra =~ m/(a\/.+) (b\/.+)/;
-				$a_file ||= "";
-				$b_file ||= "";
+				# Note file may contains spaces, and a file name may itself
+				# contain " b/", so we first try to split on the position that
+				# makes both sides the same path (the common case)
+				my ($a_file) = bleach_text($extra) =~ m/^--git (\w\/(.+)) \w\/\2$/;
 
-				$last_file_seen = $a_file;
+				if (!defined($a_file)) {
+					# Note file may contains spaces
+					($a_file) = $extra =~ m/(a\/.+) b\/.+/;
+				}
+
+				$a_file ||= "";
+
+				$last_file_seen = sanitize_display($a_file);
 			}
 
 			$last_file_seen =~ s|^\w/||; # Remove a/ (and handle diff.mnemonicPrefix).
@@ -615,12 +689,28 @@ sub do_dsf_stuff {
 			$meta_color    = $1;
 			$git_show_mode = 1;
 
-			# Rulers after this (file names) are in a box
-			$ruler_shape = 'box';
+			# Rulers after this (file names) are in a box (see diff-so-fancy.fileNameRulerShape)
+			$ruler_shape = $file_name_ruler_shape;
 
 			draw_ruler($line, "ruler", $meta_color);
+		################################################
+		# Add a human readable string to "Date:" lines #
+		################################################
+		} elsif ($line =~ /^Date:.*?(\w.+)/) {
+			my $unixtime = git_datestr_unixtime($1);
+
+			if ($unixtime) {
+				my $diff  = time() - $unixtime;
+				my $human = human_time_diff($diff, 1);
+
+				# Append the human string to the line
+				$line =~ s/$/ ($human)/;
+			}
+
+			print $line;
 		########################################
 		# Find the first file: --- a/README.md #
+		# This is a standard line change       #
 		########################################
 		} elsif (!$in_hunk && $line =~ /^$ansi_color_regex--- (\w\/)?(.+?)(\e|\t|$)/) {
 			$meta_color = get_config_color("meta");
@@ -644,7 +734,7 @@ sub do_dsf_stuff {
 			}
 
 			if ($file_2 ne "/dev/null") {
-				$last_file_seen = $file_2;
+				$last_file_seen = sanitize_display($file_2);
 			}
 
 			# Check if the last 'diff' line specified recursive
@@ -674,24 +764,31 @@ sub do_dsf_stuff {
 				$str = file_change_string($file_1,$file_2) . " ${reset_color}${meta_color}\@ $start_line${reset_color}\n";
 			} else {
 				$str = file_change_string($file_1,$file_2) . "\n";
+
+				if ($do_sem_stuff && !$patch_mode) {
+					my $sem_str  = get_sem_info($file_2, $chunk_str);
+					$str        .= "\n" . $sem_str;
+				}
 			}
 
-			draw_ruler($str, $ruler_shape, $meta_color);
+			draw_ruler($str, $ruler_shape, $meta_color, osc_file_header_record($file_1, $file_2));
 		########################################
 		# Check for "@@ -3,41 +3,63 @@" syntax #
 		########################################
 		} elsif (!$change_hunk_indicators && $line =~ /^${ansi_color_regex}(@@@* .+? @@@*)(.*)/) {
 			$in_hunk = 1;
+			osc_seed_hunk($line);
 
-			print $line;
+			print osc_hunk_header_record() . $line;
 		} elsif ($change_hunk_indicators && $line =~ /^${ansi_color_regex}(@@@* .+? @@@*)(.*)/) {
 			$in_hunk = 1;
+			osc_seed_hunk($line);
 
 			my $frag_color  = $1;
 			my $hunk_header = $4;
-			my $remain      = bleach_text($5);
+			my $remain      = sanitize_display(bleach_text($5));
 
-			# The number of colums to remove (1 or 2) is based on how many commas in the hunk header
+			# The number of columns to remove (1 or 2) is based on how many commas in the hunk header
 			$columns_to_remove   = (char_count(",",$hunk_header)) - 1;
 			# On single line removes there is NO comma in the hunk so we force one
 			if ($columns_to_remove <= 0) {
@@ -716,8 +813,12 @@ sub do_dsf_stuff {
 			}
 
 			if (!$short_headers) {
-				print $frag_color;
-				print "@ $last_file_seen:$start_line \@${reset_color}${last_function_color}${remain}${reset_color}\n";
+				# The row announcing the hunk carries the hunk's `h` record.
+				# (With shortHeaders on, no hunk rows are rendered at all, so
+				# there is nothing to tag.)
+				my $str = osc_hunk_header_record() . "$frag_color@ $last_file_seen:$start_line \@${reset_color}${last_function_color}${remain}${reset_color}\n";
+
+				print $str;
 			}
 		###################################
 		# Remove any new file permissions #
@@ -740,29 +841,73 @@ sub do_dsf_stuff {
 		################################
 		# Look for binary file changes #
 		################################
-		} elsif ($line =~ /^Binary files (\w\/)?(.+?) and (\w\/)?(.+?) differ/) {
-			my $change = file_change_string($2,$4);
+		} elsif ($line =~ /^Binary files (.+) differ/) {
+			my $names = $1;
+
+			# a file name may itself contain " and ", so prefer the separator
+			# that is followed by the b-side prefix (or /dev/null)
+			my ($file_1,$file_2) = $names =~ /^(.+) and (\w\/.+|\/dev\/null)$/;
+			if (!defined($file_1)) {
+				($file_1,$file_2) = $names =~ /^(.+?) and (.+)$/;
+			}
+			if (!defined($file_1)) {
+				print $line;
+				$i++;
+				next;
+			}
+
+			$file_1 =~ s|^\w/||;
+			$file_2 =~ s|^\w/||;
+
+			my $change = file_change_string($file_1,$file_2);
 			my $str    = "$meta_color$change (binary)\n";
 
-			draw_ruler($str, $ruler_shape, $meta_color);
+			draw_ruler($str, $ruler_shape, $meta_color, osc_file_header_record($file_1, $file_2));
 		#####################################################
 		# Check if we're changing the permissions of a file #
 		#####################################################
 		} elsif ($clean_permission_changes && $line =~ /^${ansi_color_regex}old mode (\d+)/) {
 			my ($old_mode) = $4;
-			my $next = shift(@$input);
+			my $line_color = $1;
+			my $next       = shift(@$input);
 
-			if ($1) {
-				print $1; # Print out whatever color we're using
+			my ($new_mode);
+			if (defined($next)) {
+				($new_mode) = $next =~ m/new mode (\d+)/;
 			}
 
-			my ($new_mode) = $next =~ m/new mode (\d+)/;
+			# The 'old mode' line isn't followed by a 'new mode' line (truncated
+			# input, or something else entirely). Print both lines untouched.
+			if (!defined($new_mode)) {
+				print $line;
+
+				if (defined($next)) {
+					unshift(@$input, $next);
+				}
+
+				$i++;
+				next;
+			}
+
+			if ($line_color) {
+				print $line_color; # Print out whatever color we're using
+			}
 
 			if ($patch_mode) {
 				print "\n";
 			}
-			print "$last_file_seen changed file mode from $old_mode to $new_mode\n";
 
+			# For a mode-only change this line is the only row announcing the
+			# file, so it carries the file's `f` record -- that keeps files with
+			# no content lines visible to a host (spec §5.5). When the file also
+			# has content (an index/similarity line follows), the ruled file
+			# header drawn later is the file's header instead.
+			my $osc = "";
+			my $peek = $input->[0] || "";
+			if ($peek !~ /^${ansi_color_regex}(index |similarity index )/) {
+				$osc = osc_file_header_record($last_file_seen, $last_file_seen);
+			}
+			print $osc . "$last_file_seen changed file mode from $old_mode to $new_mode\n";
 		###############
 		# File rename #
 		###############
@@ -776,10 +921,10 @@ sub do_dsf_stuff {
 				next;
 			}
 
-			my $next    = shift(@$input);
+			my $next    = shift(@$input) || "";
 			my ($action1, $file1) = $next =~ /(copy|rename) from (.+?)(\e|\t|$)/;
 
-			$next       = shift(@$input);
+			$next       = shift(@$input) || "";
 			my ($action2, $file2) = $next =~ /(copy|rename) to (.+?)(\e|\t|$)/;
 
 			if ($file1 && $file2) {
@@ -795,7 +940,7 @@ sub do_dsf_stuff {
 
 				my $str = $meta_color . $change . "\n";
 
-				draw_ruler($str, $ruler_shape, $meta_color);
+				draw_ruler($str, $ruler_shape, $meta_color, osc_file_header_record($file1, $file2));
 			}
 
 			$i += 3; # We've consumed three lines
@@ -804,6 +949,9 @@ sub do_dsf_stuff {
 		# Just a regular line, print it out #
 		#####################################
 		} else {
+			# Save the line before we muck around with it
+			my $orig = $line;
+
 			# Mark empty line with a red/green box indicating addition/removal
 			if ($mark_empty_lines) {
 				$line = mark_empty_line($line);
@@ -813,7 +961,26 @@ sub do_dsf_stuff {
 			if ($strip_leading_indicators) {
 				$line = strip_leading_indicators($line,$columns_to_remove);
 			}
-			print $line;
+
+			# Raw diffs we color manually, but only when strip_leading_indicators
+			# hasn't already handled it
+			if ($manually_color_lines && !$strip_leading_indicators) {
+				my $first_char = substr($line, 0, 1);
+
+				if ($first_char eq "+") {
+					$line = $add_line_color . insert_reset_at_line_end($line);
+				} elsif ($first_char eq "-") {
+					$line = $remove_line_color . insert_reset_at_line_end($line);
+				}
+			}
+
+			# Classify the line for OSC 1717 metadata while its leading +/-
+			# indicator is still present, before we rewrite the line below.
+			if ($osc_metadata_version) {
+				print osc_record_for_line($orig);
+			}
+
+			print sanitize_display($line);
 		}
 
 		$i++;
@@ -828,9 +995,200 @@ sub do_dsf_stuff {
 sub parse_hunk_header {
 	my ($line) = @_;
 	my ($o_ofs, $o_cnt, $n_ofs, $n_cnt) = $line =~ /^\@\@+(?: -(\d+)(?:,(\d+))?)+ \+(\d+)(?:,(\d+))? \@\@+/;
-	$o_cnt = 1 unless defined $o_cnt;
-	$n_cnt = 1 unless defined $n_cnt;
+	if (!defined $o_cnt) {
+		$o_cnt = 1;
+	}
+	if (!defined $n_cnt) {
+		$n_cnt = 1;
+	}
 	return ($o_ofs, $o_cnt, $n_ofs, $n_cnt);
+}
+
+# Negotiate the OSC 1717 diff-line-metadata protocol version against the host's
+# advertised list in OSC1717 (e.g. "V1" or "V1,V2"). Returns the highest version
+# we both understand, or undef when no host is asking (the variable is unset),
+# in which case nothing is emitted and the output is byte-for-byte unchanged.
+# See diff-line-metadata-osc-spec.md for the protocol.
+sub negotiated_osc_version {
+	my $supported  = 1; # Highest version this build knows how to emit
+	my $advertised = $ENV{OSC1717} || "";
+
+	if (!$advertised) {
+		return undef;
+	}
+
+	# Loop through all the OSC params looking for 'V1' and pull out
+	# the highest number
+	my $best = undef;
+	foreach my $v (split(/,/, $advertised)) {
+		$v = trim($v);
+		if ($v !~ /^V(\d+)$/) { next; }
+
+		my $num = int($1);
+		if ($num > $supported) { next; }
+
+		if (!defined($best) || $num > $best) {
+			$best = $num;
+		}
+	}
+
+	return $best;
+}
+
+# Seed the OSC 1717 line counters at a hunk header. Combined/merge diffs (@@@)
+# carry multiple old-file sides and a different line-number model, so we don't
+# annotate them (matching the delta/difftastic prototypes); the same goes for an
+# unparseable header.
+sub osc_seed_hunk {
+	my ($line) = @_;
+
+	if (!$osc_metadata_version) {
+		return undef;
+	}
+
+	my $bleached = bleach_text($line);
+	if ($bleached =~ /^@@@/) {
+		$osc_skip_hunk = 1;
+		return undef;
+	}
+
+	my ($o_ofs, $o_cnt, $n_ofs, $n_cnt) = parse_hunk_header($bleached);
+	if (!defined($o_ofs) || !defined($n_ofs)) {
+		$osc_skip_hunk = 1;
+		return undef;
+	}
+
+	# The record carries the new-file path, falling back to the old path for a
+	# deletion (where the new side is /dev/null) -- the same preference the host
+	# applies. $file_1/$file_2 are this file's old/new paths from its ---/+++
+	# lines; preferring them over $last_file_seen keeps the path for a noprefix
+	# deletion, which never reaches $last_file_seen.
+	my $path = $file_1;
+	if (defined($file_2) && $file_2 ne "" && $file_2 ne "/dev/null") {
+		$path = $file_2;
+	}
+
+	$osc_old_line       = $o_ofs;
+	$osc_new_line       = $n_ofs;
+	$osc_old_remaining  = $o_cnt;
+	$osc_new_remaining  = $n_cnt;
+	$osc_file           = sanitize_display(defined($path) ? $path : "");
+	$osc_skip_hunk      = 0;
+}
+
+# Build the OSC 1717 record for a line diff-so-fancy passes through unchanged.
+# Nearly all of those are content lines of a hunk; the exception is the row git
+# opens a submodule's section with, which announces a file of the diff and so
+# gets an `f` record naming the submodule.
+sub osc_record_for_line {
+	my ($line) = @_;
+
+	my $submodule = submodule_header_path($line);
+	if (defined($submodule)) {
+		return osc_file_header_record($submodule, $submodule);
+	}
+
+	return osc_for_content_line($line);
+}
+
+# The submodule a "Submodule ..." row names, or undef for any other line. git
+# gives a submodule no "diff --git" header, so this row is the only place its
+# path is stated. There are two shapes: the commit the submodule is checked out
+# at has moved ("Submodule sub a32f27c..2d9f921:", with "..." in place of ".."
+# where the move is no fast-forward, " (rewind)" where it goes backwards, and a
+# message in brackets in place of the colon where the two commits cannot both
+# be read), or its working tree is dirty ("Submodule sub contains untracked
+# content").
+#
+# The path is captured greedily: git writes it unquoted, so a path that itself
+# ends in something reading like a range of commits is told apart by matching
+# the last such range on the row.
+sub submodule_header_path {
+	my ($line) = @_;
+
+	my $bleached = bleach_text($line);
+	chomp($bleached);
+
+	if ($bleached =~ /^Submodule (.+) (?:contains (?:untracked|modified) content|[0-9a-f]+\.{2,3}[0-9a-f]+(?: \(.*\))?:?)$/) {
+		return $1;
+	}
+
+	return undef;
+}
+
+# Build the OSC 1717 record for a content line and advance the line counters.
+# Returns the escape sequence to print before the line, or "" for non-content
+# lines (e.g. "\ No newline at end of file") and un-annotated hunks. Must be
+# called before the leading +/- indicator is stripped, as that is how the line
+# is classified; the indicator survives DiffHighlight, after any leading ANSI.
+sub osc_for_content_line {
+	my ($line) = @_;
+
+	if (!$osc_metadata_version || $osc_skip_hunk) { return ''; }
+	if ($line !~ /^${ansi_color_regex}([ +-])/)   { return ''; }
+	my $indicator = $4;
+
+	# The hunk's @@ counts are exact, so a line whose side(s) the hunk has
+	# already used up is not part of the hunk -- it only looks like content
+	# (a "  > subject" submodule log line, a diffstat or an indented commit
+	# message in `git log -p` output). Such a line carries no record; tagging
+	# it would name the last hunk's file and line numbers, which it has
+	# nothing to do with.
+	my ($type, $new_line, $old_field);
+	if ($indicator eq "+") {
+		# Addition: advances the new-file side only.
+		if ($osc_new_remaining <= 0) { return ''; }
+		$osc_new_remaining--;
+		($type, $new_line, $old_field) = ("a", $osc_new_line++, "");
+	} elsif ($indicator eq "-") {
+		# Deletion: sits at the current new-file position (which does not
+		# advance) and carries its own old-file line; advances the old side.
+		if ($osc_old_remaining <= 0) { return ''; }
+		$osc_old_remaining--;
+		($type, $new_line, $old_field) = ("d", $osc_new_line, $osc_old_line++);
+	} else {
+		# Context: advances both sides.
+		if ($osc_old_remaining <= 0 || $osc_new_remaining <= 0) { return ''; }
+		$osc_old_remaining--;
+		$osc_new_remaining--;
+		($type, $new_line, $old_field) = ("c", $osc_new_line++, "");
+		$osc_old_line++;
+	}
+
+	my $ret = "\e]1717;${osc_metadata_version};${type};${new_line};${old_field};${osc_file}\e\\";
+
+	return $ret;
+}
+
+# Build the OSC 1717 `f` (file-header) record for a file-header block, or ""
+# when no host negotiated the protocol. The path prefers the new-file side,
+# falling back to the old side for a deletion -- the same preference
+# osc_seed_hunk applies, so the header groups with its file's content records.
+# An `f` record never carries line numbers (spec §5.5): a file header needs
+# none, and a streaming renderer doesn't know the first hunk's line yet when
+# it draws the header.
+sub osc_file_header_record {
+	my ($old_path, $new_path) = @_;
+
+	if (!$osc_metadata_version) { return ''; }
+
+	my $path = $old_path;
+	if (defined($new_path) && $new_path ne "" && $new_path ne "/dev/null") {
+		$path = $new_path;
+	}
+	$path = sanitize_display(defined($path) ? $path : "");
+
+	return "\e]1717;${osc_metadata_version};f;;;${path}\e\\";
+}
+
+# Build the OSC 1717 `h` (hunk-header) record for the hunk osc_seed_hunk has
+# just seeded, or "" for un-annotated hunks. Its new-line is the hunk's first
+# new-file line (spec §5.2), which is exactly what the freshly seeded counter
+# holds. Must be called after osc_seed_hunk and before any content line.
+sub osc_hunk_header_record {
+	if (!$osc_metadata_version || $osc_skip_hunk) { return ''; }
+
+	return "\e]1717;${osc_metadata_version};h;${osc_new_line};;${osc_file}\e\\";
 }
 
 # Mark the first char of an empty line
@@ -1023,6 +1381,22 @@ sub bleach_text {
 	return $str;
 }
 
+
+sub sanitize_display {
+	my $s = shift();
+
+	# Remove line feeds
+	$s =~ s/\r//g;
+	# Strip OSC (Operating System Command) sequences.
+	$s =~ s/\e\].*?(?:\x07|\e\\)//gs;
+	# Strip DCS / PM / APC / SOS sequences
+	$s =~ s/\e[P\^X_].*?\e\\//gs;
+	# Strips other escape sequences like: cursor movement, mode changes, etc
+	$s =~ s/\e(?!\[[0-9;]*m).//g;
+
+	return $s;
+}
+
 # Remove all trailing and leading spaces
 sub trim {
 	my $s = shift();
@@ -1037,6 +1411,9 @@ sub trim {
 sub file_change_string {
 	my $file_1 = shift();
 	my $file_2 = shift();
+
+	$file_1 = sanitize_display($file_1);
+	$file_2 = sanitize_display($file_2);
 
 	my $ret = "";
 
@@ -1189,38 +1566,6 @@ sub set_defaults {
 	return 1;
 }
 
-# Borrowed from: https://www.perturb.org/display/1167_Perl_ANSI_colors.html
-# String format: '115', '165_bold', '10_on_140', 'reset', 'on_173', 'red', 'white_on_blue'
-sub color {
-	my ($str, $txt) = @_;
-
-	# If we're NOT connected to a an interactive terminal don't do color
-	#if (-t STDOUT == 0) { return ''; }
-
-	# No string sent in, so we just reset
-	if (!length($str) || $str eq 'reset') { return "\e[0m"; }
-
-	# Some predefined colors
-	my %color_map = qw(red 160 blue 27 green 34 yellow 226 orange 214 purple 93 white 15 black 0);
-	$str =~ s|([A-Za-z]+)|$color_map{$1} // $1|eg;
-
-	# Get foreground/background and any commands
-	my ($fc,$cmd) = $str =~ /^(\d{1,3})?_?(\w+)?$/g;
-	my ($bc)      = $str =~ /on_(\d{1,3})$/g;
-
-	# Some predefined commands
-	my %cmd_map = qw(bold 1 italic 3 underline 4 blink 5 inverse 7);
-	my $cmd_num = $cmd_map{$cmd // 0};
-
-	my $ret = '';
-	if ($cmd_num)     { $ret .= "\e[${cmd_num}m"; }
-	if (defined($fc)) { $ret .= "\e[38;5;${fc}m"; }
-	if (defined($bc)) { $ret .= "\e[48;5;${bc}m"; }
-	if ($txt)         { $ret .= $txt . "\e[0m";   }
-
-	return $ret;
-}
-
 # Get colors used for various output sections (memoized)
 sub get_config_color {
 	my $str = shift();
@@ -1308,8 +1653,12 @@ sub git_ansi_color {
 	my $fg  = $parts[0] // "";
 	my $bg  = $parts[1] // "";
 
-	set_ansi_color($fg, 0 , \@ansi_part, $colors) if $fg;
-	set_ansi_color($bg, 10, \@ansi_part, $colors) if $bg;
+	if ($fg) {
+		set_ansi_color($fg, 0 , \@ansi_part, $colors);
+	}
+	if ($bg) {
+		set_ansi_color($bg, 10, \@ansi_part, $colors);
+	}
 
 	#############################################
 
@@ -1368,6 +1717,17 @@ sub starts_with_ansi {
 	}
 }
 
+# The width $COLUMNS states, or zero if it states none
+sub get_columns_env_width {
+	my $columns = trim($ENV{'COLUMNS'});
+
+	if (is_numeric($columns) && $columns > 0) {
+		return int($columns);
+	}
+
+	return 0;
+}
+
 sub get_terminal_width {
 	# Make width static so we only calculate it once
 	state $width;
@@ -1376,9 +1736,15 @@ sub get_terminal_width {
 		return $width;
 	}
 
+	my $columns_env_width = get_columns_env_width();
+
 	# If there is a ruler width in the config we use that
 	if ($ruler_width) {
 		$width = $ruler_width;
+	# A caller that runs us with no terminal on our output, such as an editor or a
+	# TUI showing the result in one of its own views, states the width in $COLUMNS
+	} elsif ($columns_env_width) {
+		$width = $columns_env_width;
 	# Otherwise we check the terminal width using tput
 	} else {
 		my $tput = `tput cols`;
@@ -1398,12 +1764,14 @@ sub get_terminal_width {
 	return $width;
 }
 
-sub show_debug_info {
+sub log_debug_info {
 	my @less    = get_less_charset();
-	my $git_ver = trim(`git --version 2>&1`);
-	$git_ver    =~ s/[^\d.]//g;
+	my $git_str = trim(`git --version 2>&1`);
 
-	if ($git_ver !~ /git/) {
+	# `git version 2.47.3`
+	my ($git_ver) = $git_str =~ m/([\d\.]+)/;
+
+	if (!$git_ver || $git_ver !~ /\d/) {
 		$git_ver = "Unknown";
 	} else {
 		$git_ver = "v" . $git_ver;
@@ -1414,6 +1782,7 @@ sub show_debug_info {
 	$out    .= "Perl            : $^V\n";
 	$out    .= "\n";
 	$out    .= "Terminal width  : " . get_terminal_width() . "\n";
+	$out    .= "\$COLUMNS env var: " . ($ENV{COLUMNS} // "") . "\n";
 	$out    .= "Terminal \$LANG  : " . ($ENV{LANG} || "") . "\n";
 	$out    .= "\n";
 	$out    .= "Supports Unicode: " . yes_no(should_print_unicode()) . "\n";
@@ -1424,8 +1793,6 @@ sub show_debug_info {
 	$out    .= "\n";
 	$out    .= "Is Windows      : " . yes_no(is_windows()) . "\n";
 	$out    .= "Operating System: $^O\n";
-
-	print $out;
 
 	my @lines = split(/\n/, $out);
 	debug_log(@lines);
@@ -1491,19 +1858,24 @@ sub debug_log {
 
 	state $fh;
 	if (!$fh) {
-		printf("%sDebug log enabled:%s $file\n", color('orange'), color());
+		printf(STDERR "%sDebug log enabled:%s $file\n", color('orange'), color());
 		open ($fh, ">", $file) or die("Cannot write to $file");
 	}
 
 	foreach my $log_line (@lines) {
 		$log_line = trim($log_line);
-		print $fh "$date_str: $log_line\n";
+
+		if ($log_line) {
+			print $fh "$date_str: $log_line\n";
+		} else {
+			print $fh "$date_str:\n";
+		}
 	}
 
 	return 1;
 }
 
-# Find the commom prefix chars between two strings
+# Find the common prefix chars between two strings
 # common_prefix("foobar", "food is yummy"); # 'foo'
 sub common_prefix {
 	my ($a, $b) = @_;
@@ -1554,7 +1926,7 @@ sub get_diff_chunks {
 	# Loop through all the lines and build end line numbers for each "chunk"
 	for (my $i = 0; $i < $total_lines; $i++) {
 		my $line           = $lines[$i];
-		my $is_header_line = $line =~ m/^${ansi_color_regex}(diff|index|Submodule|---|\+\+\+|@@?|new|deleted|old)\s/;
+		my $is_header_line = $line =~ m/^${ansi_color_regex}(diff|index|Submodule|---|\+\+\+|@@?|new|deleted|old|commit)\s/;
 		$is_header_line    = int($is_header_line);
 
 		#if ($is_header_line) {
@@ -1678,12 +2050,109 @@ sub extract_start_line {
 	return $start_line;
 }
 
+sub get_sem_info {
+	my ($file, $diff_str) = @_;
+	$diff_str             = bleach_text($diff_str);
+
+	# Make sure we have the real sem and not the GNU parallels version
+    state $sem_help = `sem --help`;
+    state $sem_exit = ($? >> 8);
+    if (($sem_exit > 0) || !$sem_help || ($sem_help =~ m/GNU Parallel/)) {
+        return '';
+    }
+
+	#################################################
+
+	require JSON::PP;
+	require IPC::Open3;
+	require Symbol;
+
+	# Open a handle to sem
+	my $stderr = Symbol::gensym();
+	my $pid    = IPC::Open3::open3(my $stdin, my $stdout, $stderr, "sem diff --patch --format json");
+
+	binmode($stdin, ":encoding(UTF-8)");
+
+	# Send this diff chunk as STDIN to sem
+	print $stdin $diff_str;
+	close $stdin;
+
+	# Read the output from sem
+	my $out = do { local $/; <$stdout> };
+	waitpid($pid, 0);
+
+	#################################################
+
+	# If it's not JSON
+	if ($out !~ /^{/) { return ''; }
+
+	my $x       = JSON::PP::decode_json($out);
+	my @changes = @{$x->{changes}};
+
+	# Pull out the data we need from the JSON
+	my $data = [];
+	foreach my $x (@changes) {
+		my $obj = {
+			file   => $x->{filePath}   || "",
+			change => $x->{changeType} || "",
+			entity => $x->{entityType} || "",
+			name   => $x->{entityName} || "",
+		};
+
+		push(@$data, $obj);
+	}
+
+	# Build the output string
+	my $ret = '';
+	foreach my $x (@$data) {
+		my $glyph  = "~";
+		my $color  = '';
+		my $reset  = color('reset');
+
+		my $change = $x->{change}              || "";
+		my $entity = $reset . $x->{entity}     || "";
+		my $name   = color('white', $x->{name} || "");
+
+		if ($change eq 'added') {
+			$glyph = "+";
+			$color = 'green';
+		} elsif ($change eq 'deleted') {
+			$glyph = "-";
+			$color = 'red';
+		} else {
+			$glyph = "~";
+			$color = 'yellow';
+		}
+
+		# Colorize the glyph
+		$glyph = color($color, $glyph);
+
+		$ret .= sprintf("%s %-18s %-50s %s%s%s\n", $glyph, $entity, $name, color($color), $change, color('reset'));
+	}
+
+	return $ret;
+}
+
 sub draw_ruler {
-	my ($str, $type, $color) = @_;
+	my ($str, $type, $color, $osc) = @_;
 
 	$str     = trim($str);
 	$type  ||= 'ruler';
 	$color ||= "";
+	# An OSC 1717 record to attach to the block: every row of a multi-row
+	# header carries the same record, like a wrapped content line (spec §6.4).
+	$osc   ||= "";
+
+	my @lines = split(/\n/, $str);
+	my $max   = 0;
+	foreach my $line (@lines) {
+		my $raw = bleach_text($line);
+		my $len = length($raw);
+
+		if ($len > $max) { $max = $len; }
+	}
+
+	$max++; # Give us a little padding on the right
 
 	# Default to ASCII chars
 	my $dash  = "-";
@@ -1693,26 +2162,171 @@ sub draw_ruler {
 
 	# If we're in unicode mode we use unicode chars instead
 	if ($use_unicode_dash_for_ruler && should_print_unicode()) {
-		# perl -E 'use Dump::Krumo; use Encode; kx(Encode::encode("UTF-8", "\x{2503}"));'
-		$dash  = "\x{E2}\x{94}\x{80}";
-		$top_r = "\x{E2}\x{94}\x{90}";
-		$bot_r = "\x{E2}\x{94}\x{98}";
-		$right = "\x{E2}\x{94}\x{82}";
+		# https://unicodeplus.com/block/2500
+		$dash  = "\x{2500}";
+		$top_r = "\x{2510}";
+		$bot_r = "\x{2518}";
+		$right = "\x{2502}";
 	}
 
 	if ($type eq 'ruler') {
 		my $width = get_terminal_width();
 		my $line  = $color . $dash x $width . $reset_color;
 
-		print $line  . "\n";
-		print $color . $str . $reset_color . "\n";
-		print $line  . "\n";
-	} elsif ($type eq 'box') {
-		my $len = length(bleach_text($str));
+		# $str may span several rows (e.g. semantic info below the file name);
+		# each gets the record.
+		if ($osc) {
+			$str =~ s/\n/\n$osc/g;
+		}
 
-		print $color . ($dash x $len) . $top_r . $reset_color . "\n";
-		print $color . $str . $right           . $reset_color . "\n";
-		print $color . ($dash x $len) . $bot_r . $reset_color . "\n";
+		print $osc   . $line . "\n";
+		print $osc   . $color . $str . $reset_color . "\n";
+		print $osc   . $line . "\n";
+	} elsif ($type eq 'box') {
+		my $len = $max;
+
+		print $osc . $color . ($dash x $len) . $top_r . $reset_color . "\n";
+		foreach my $line (@lines) {
+			my $padding  = $len - length(bleach_text($line));
+			$line       .= " " x $padding;
+
+			print $osc . $color . $line . $color . $right . $reset_color . "\n";
+		}
+		print $osc . $color . ($dash x $len) . $bot_r . $reset_color . "\n";
+	}
+}
+
+sub git_datestr_unixtime {
+	my $str = shift();
+
+	if ($str !~ /:/) {
+		return '';
+	}
+
+	my %month = (
+		Jan => 1, Feb => 2 , Mar => 3 , Apr => 4 ,
+		May => 5, Jun => 6 , Jul => 7 , Aug => 8 ,
+		Sep => 9, Oct => 10, Nov => 11, Dec => 12,
+	);
+
+	my ($wday, $mon_str, $mday, $year, $tz, $mon, $hour, $min, $sec);
+
+	# Wed Jul 15 08:31:07 2026 -0700
+	if ($str =~ m/^\w{3} \w{3} \d{1,2} /) {
+		my @p = split('[ :]', $str);
+
+		($wday, $mon_str, $mday, $hour, $min, $sec, $year, $tz) = @p;
+
+		$mon = $month{$mon_str} || 0;
+	# This is --date iso: `2026-07-15 10:21:01 -0700`
+	} elsif ($str =~ m/^\d{4}-\d{2}-\d{2} /) {
+		my @p = split('[-: ]', $str, 7);
+
+		($year, $mon, $mday, $hour, $min, $sec, $tz) = @p;
+	} else {
+		return "";
+	}
+
+	# `--date=local` (and log.date=local) omit the timezone offset
+	$tz //= 0;
+
+	# Convert local time to UTC using timezone offset like -700
+	my $offset_hours   = int($tz / 100);
+	my $offset_minutes = abs($tz % 100);
+	my $offset_seconds = ($offset_hours * 3600) + ($offset_minutes * 60);
+
+	#print "TIME: sec=$sec min=$min hour=$hour day=$mday mon=$mon year=$year tz=$tz\n";
+
+	my $epoch = Time::Local::timegm($sec, $min, $hour, $mday, $mon - 1, $year - 1900);
+	my $ret   = $epoch - $offset_seconds;
+
+	return $ret;
+}
+
+sub human_time_diff {
+	my ($raw, $add_extra) = @_;
+
+	my $seconds = abs(int($raw));
+	my $num     = 0;
+	my $unit    = "";
+
+	my $extra  = " ago";
+	if ($raw < 0) {
+		$extra = " in the future";
+	}
+
+	my $ret = "";
+	if ($seconds < 120) {
+		$ret = "just now";
+		return $ret;
+	} elsif ($seconds < 3600) {
+		$num  = int($seconds / 60);
+		$unit = "minute";
+	} elsif ($seconds < 86400) {
+		$num  = int($seconds / 3600);
+		$unit = "hour";
+	} elsif ($seconds < 86400 * 30) {
+		$num  = int($seconds / 86400);
+		$unit = "day";
+	} elsif ($seconds < (86400 * 365)) {
+		$num  = int($seconds / (86400 * 30));
+		$unit = "month";
+	} else {
+		$num  = int($seconds / (86400 * 365));
+		$unit = "year";
+	}
+
+	if ($num > 1) { $unit .= "s"; }
+	if ($unit) { $ret = "$num $unit"; }
+
+	if ($add_extra) {
+		$ret .= $extra;
+	}
+
+	return $ret;
+}
+
+# Borrowed from: https://www.perturb.org/display/1167_Perl_ANSI_colors.html
+# String format: '115', '165_bold', '10_on_140', 'reset', 'on_173', 'red', 'white_on_blue'
+sub color {
+	my ($str, $txt) = @_;
+
+	# For d-s-f purposes we ALWAYS colorize
+	#if (-t STDOUT == 0) { return $txt // ""; } # No interactive terminal
+	if (!length($str) || $str eq 'reset') { return "\e[0m";    } # No string = RESET
+
+	# Some predefined colors/commands
+	my %color_map = qw(red 160 blue 27 green 34 yellow 226 orange 214 purple 93 white 15 black 0);
+	my %cmd_map   = qw(bold 1 italic 3 underline 4 blink 5 inverse 7);
+
+	# Pre-process the string.
+	$str =~ s/on_/-/;                              # "on_" becomes a negative number
+	$str =~ s|([A-Za-z]+)|$color_map{$1} // $1|eg; # command number
+
+	my @parts = split("_", $str);
+	foreach my $p (@parts) {
+		my $cmd_num = $cmd_map{$p // 0};
+
+		if    ($cmd_num)                      { $p = $cmd_num;               }
+		elsif (defined($p) && $p =~ /^-(.+)/) { $p = get_ansi_color($1, 48); }
+		elsif (defined($p))                   { $p = get_ansi_color($p, 38); }
+	}
+
+	my $ret = "\e[" . join(";", @parts) . "m";
+
+	if (defined($txt)) { $ret .= $txt . "\e[0m";   }
+
+	return $ret;
+}
+
+sub get_ansi_color {
+	my ($str, $mode) = @_;
+
+	if ($str =~ m/#(\w{6})/) {
+		my ($r,$g,$b) = unpack('C3', (pack 'H6', $1));
+		return "$mode;2;$r;$g;$b";
+	} else {
+		return "$mode;5;$str";
 	}
 }
 
@@ -1732,7 +2346,10 @@ BEGIN {
 
 	# If you're me you load a debug library
 	if ($ENV{USER} && ($ENV{USER} eq "bakers")) {
+		no warnings 'once';
+
 		require Dump::Krumo;
+		$Dump::Krumo::use_color = 2;
 		Dump::Krumo->import(qw(k kd));
 	}
 }
@@ -1777,20 +2394,38 @@ B<changeHunkIndicators:> Simplify Git header chunks to a human readable format. 
 
     git config --bool --global diff-so-fancy.changeHunkIndicators false
 
-B<stripLeadingSymbols:> Should the + or - symbols at line-start be removed. (Default: true)
+B<stripLeadingSymbols:> Remove the C<+> or C<-> symbols at start of each diff line. (Default: true)
 
     git config --bool --global diff-so-fancy.stripLeadingSymbols false
 
-B<useUnicodeRuler:> By default, the separator for the file header uses Unicode line-drawing
-characters. If this is causing output errors on your terminal, set this to false to use ASCII
-characters instead. (Default: true)
+B<useUnicodeRuler:> Use Unicode to draw the ruler lines. Setting this to false will use ASCII instead. (Default: true)
 
     git config --bool --global diff-so-fancy.useUnicodeRuler false
 
-B<rulerWidth:> By default, the separator for the file header spans the full width of the
-terminal. Use rulerWidth to set the width of the file header manually.
+B<rulerWidth:> rulerWidth sets the width of the ruler lines. (Default: screen width)
 
     git config --global diff-so-fancy.rulerWidth 80
+
+B<fileNameRulerShape:> Shape of the ruler drawn around file names in C<git show> output. Set this to C<ruler> to use full width ruler lines instead of boxes. (Default: box)
+
+    git config --global diff-so-fancy.fileNameRulerShape ruler
+
+B<shortHeaders:> Simplify the header information to a single line for filename and line number. (Default false)
+
+    git config --global diff-so-fancy.shortHeaders true
+
+B<semIntegration> Include the summary from sem in the header for each changed file. (Default false)
+
+    git config --global diff-so-fancy.semIntegration true
+
+=head1 ENVIRONMENT
+
+B<COLUMNS:> If C<COLUMNS> holds a positive number, C<diff-so-fancy> renders at that width instead
+of asking the terminal. This is how a caller that runs C<diff-so-fancy> with no terminal on its
+output, such as an editor or a TUI showing the result in one of its own views, states the width to
+render for. Git resolves its own width the same way, and sets C<COLUMNS> for the pager it spawns.
+
+C<diff-so-fancy.rulerWidth> still wins over C<COLUMNS>.
 
 =head1 HOMEPAGE
 
@@ -1806,4 +2441,4 @@ terminal. Use rulerWidth to set the width of the file header manually.
 
 - https://github.com/jesseduffield/lazygit/blob/master/docs/Custom_Pagers.md#diff-so-fancy
 
-# vim: tabstop=4 shiftwidth=4 noexpandtab autoindent softtabstop=4
+# vim: tabstop=4 shiftwidth=4 noexpandtab autoindent softtabstop=4 filetype=perl
