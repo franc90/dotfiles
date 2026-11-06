@@ -82,6 +82,12 @@ export HISTSIZE=50000
 export HISTFILESIZE=50000
 export HISTTIMEFORMAT="[%F %T] "
 
+# Share history between open terminals before each prompt.
+case ";${PROMPT_COMMAND[*]-};" in
+    *";history -a; history -n;"*) ;;
+    *) PROMPT_COMMAND+=('history -a; history -n') ;;
+esac
+
 # ############### nnn ##################
 
 # Change prompt to know I'm in shell of nnn's
