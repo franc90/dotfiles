@@ -34,10 +34,11 @@ Custom shortcuts:
 - `Super+f` opens Nautilus in the home folder.
 - `Super+w` changes wallpaper.
 
-### NILLKIN touchpad fix
+### NILLKIN touchpad fix and modifier keys
 
 Normal `make` setup also installs the NILLKIN Cube Pocket keyboard pointer bridge and its
-`python3-evdev` dependency. To install or update only this fix, run:
+`python3-evdev` dependency, plus an Alt/Command (Super) swap on both sides of the
+NILLKIN keyboard. To install or update only these settings, run:
 
 ```bash
 make install-nillkin-pointer
@@ -52,11 +53,19 @@ files to:
 - `/usr/local/libexec/nillkin_pointer_bridge.py` (executable)
 - `/etc/udev/rules.d/90-nillkin-pointer.rules`
 - `/etc/systemd/system/nillkin-pointer@.service`
+- `/etc/udev/hwdb.d/90-nillkin-keyboard.hwdb`
 
 Differing existing files are backed up to `.bak` before replacement; older `.bak`
-files are preserved with numbered suffixes. Setup reloads systemd units and udev
-rules without restarting the running bridge. Reconnect the keyboard after the
+files are preserved with numbered suffixes. Setup rebuilds the hardware database
+and reloads systemd units and udev rules without restarting the running bridge.
+Reconnect the keyboard after the
 first installation or an update to activate the installed version.
+
+The modifier mapping matches Bluetooth vendor/product ID `21CE:B907`, leaving
+other keyboard models unchanged. It uses standard HID modifier scan codes; if
+your keyboard mode reports different codes, inspect them with `sudo evtest`
+and adjust the hwdb file. Remove the `700e6` and `700e7` mappings if you want to
+keep right Alt/AltGr unchanged.
 
 The udev rule starts a service instance for input devices named
 `Cube Pocket Keyboard 1 Touchpad`. No manual service enablement is needed.

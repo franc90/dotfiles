@@ -21,8 +21,10 @@ install_file() {
 install_file nillkin_pointer_bridge.py /usr/local/libexec/nillkin_pointer_bridge.py 0755
 install_file nillkin-pointer@.service /etc/systemd/system/nillkin-pointer@.service 0644
 install_file 90-nillkin-pointer.rules /etc/udev/rules.d/90-nillkin-pointer.rules 0644
+install_file 90-nillkin-keyboard.hwdb /etc/udev/hwdb.d/90-nillkin-keyboard.hwdb 0644
 
+sudo systemd-hwdb update
 sudo systemctl daemon-reload
 sudo udevadm control --reload-rules
 
-echo "NILLKIN pointer bridge installed. Reconnect the keyboard to use the installed version."
+echo "NILLKIN pointer bridge and Alt/Command swap installed. Reconnect the keyboard to apply them."
