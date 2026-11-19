@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="Cube Pocket Keyboard 1 Touchpad", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nillkin-pointer@%k.service"

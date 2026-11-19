@@ -34,6 +34,39 @@ Custom shortcuts:
 - `Super+f` opens Nautilus in the home folder.
 - `Super+w` changes wallpaper.
 
+### NILLKIN touchpad fix
+
+Normal `make` setup also installs the NILLKIN Cube Pocket keyboard pointer bridge and its
+`python3-evdev` dependency. To install or update only this fix, run:
+
+```bash
+make install-nillkin-pointer
+```
+
+This standalone target does not run the system upgrade or desktop setup.
+`make update-system` still only performs the DNF upgrade.
+
+The working files are kept in `system/nillkin-pointer/` and copied as root-owned
+files to:
+
+- `/usr/local/libexec/nillkin_pointer_bridge.py` (executable)
+- `/etc/udev/rules.d/90-nillkin-pointer.rules`
+- `/etc/systemd/system/nillkin-pointer@.service`
+
+Differing existing files are backed up to `.bak` before replacement; older `.bak`
+files are preserved with numbered suffixes. Setup reloads systemd units and udev
+rules without restarting the running bridge. Reconnect the keyboard after the
+first installation or an update to activate the installed version.
+
+The udev rule starts a service instance for input devices named
+`Cube Pocket Keyboard 1 Touchpad`. No manual service enablement is needed.
+Inspect the service and its logs with:
+
+```bash
+systemctl status 'nillkin-pointer@*.service'
+journalctl -b -u 'nillkin-pointer@*.service'
+```
+
 ### A little bit of paranoia
 
 * [privacytools](https://www.privacytools.io/)

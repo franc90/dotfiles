@@ -6,11 +6,13 @@ export STOW_DIR := $(DOTFILES_DIR)
 DNF_PACKAGES := stow exfatprogs unrar curl vim-enhanced htop tmux git nmap jq \
 	maven tree ShellCheck mpv qbittorrent xclip firewall-config flameshot \
 	yt-dlp bat nnn fzf prettyping ripgrep fd-find alacritty filezilla \
-	flatpak gimp perl-Image-ExifTool calibre diff-so-fancy gnome-tweaks pop-icon-theme
+	flatpak gimp perl-Image-ExifTool calibre diff-so-fancy gnome-tweaks pop-icon-theme \
+	python3-evdev
 
-.PHONY: install
+.PHONY: install install-nillkin-pointer
 
 install: install-apps
+	install-nillkin-pointer.sh
 	@log.sh "Installing dotfiles:"
 	@mkdir -p ~/.local/bin
 	@mkdir -p ~/.local/share/bash-completion/completions
@@ -33,6 +35,10 @@ install-apps: update-system
 	fi
 	flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 	flatpak install -y flathub md.obsidian.Obsidian
+
+install-nillkin-pointer:
+	rpm -q python3-evdev >/dev/null 2>&1 || sudo dnf install -y python3-evdev
+	install-nillkin-pointer.sh
 
 update-system:
 	@log.sh "Updating system:"
