@@ -20,17 +20,17 @@ fi
 
 current_bindings="$(gsettings get "$KEYBINDINGS_SCHEMA" custom-keybindings)"
 
-add_binding_path() {
+add_binding_value() {
   local current="$1"
-  local path="$2"
+  local value="$2"
 
   if [[ "$current" == "@as []" || "$current" == "[]" ]]; then
-    printf "['%s']" "$path"
-  elif [[ "$current" == *"'$path'"* ]]; then
+    printf "['%s']" "$value"
+  elif [[ "$current" == *"'$value'"* ]]; then
     printf "%s" "$current"
   else
     current="${current%]}"
-    printf "%s, '%s']" "$current" "$path"
+    printf "%s, '%s']" "$current" "$value"
   fi
 }
 
@@ -46,13 +46,18 @@ set_binding() {
   gsettings set "$schema_path" binding "$binding"
 }
 
-updated_bindings="$(add_binding_path "$current_bindings" "$ALACRITTY_PATH")"
-updated_bindings="$(add_binding_path "$updated_bindings" "$FIREFOX_PATH")"
-updated_bindings="$(add_binding_path "$updated_bindings" "$FILES_PATH")"
-updated_bindings="$(add_binding_path "$updated_bindings" "$WALLPAPER_PATH")"
+updated_bindings="$(add_binding_value "$current_bindings" "$ALACRITTY_PATH")"
+updated_bindings="$(add_binding_value "$updated_bindings" "$FIREFOX_PATH")"
+updated_bindings="$(add_binding_value "$updated_bindings" "$FILES_PATH")"
+updated_bindings="$(add_binding_value "$updated_bindings" "$WALLPAPER_PATH")"
 gsettings set "$KEYBINDINGS_SCHEMA" custom-keybindings "$updated_bindings"
 
 set_binding "$ALACRITTY_PATH" "Alacritty" "alacritty" "<Super>Return"
 set_binding "$FIREFOX_PATH" "Firefox" "firefox" "<Super>b"
 set_binding "$FILES_PATH" "Files" "nautilus --new-window \"$HOME\"" "<Super>f"
 set_binding "$WALLPAPER_PATH" "Change wallpaper" "$HOME/.local/bin/changeWallpaper" "<Super>w"
+
+# Extend GNOME's close-window shortcuts while preserving existing bindings.
+current_close_bindings="$(gsettings get org.gnome.desktop.wm.keybindings close)"
+updated_close_bindings="$(add_binding_value "$current_close_bindings" "<Super>F4")"
+gsettings set org.gnome.desktop.wm.keybindings close "$updated_close_bindings"

@@ -33,6 +33,8 @@ Custom shortcuts:
 - `Super+b` launches Firefox
 - `Super+f` opens Nautilus in the home folder.
 - `Super+w` changes wallpaper.
+- `Super+F4` closes the active window on any keyboard; existing close shortcuts
+  such as `Alt+F4` are preserved.
 
 ### NILLKIN touchpad fix and modifier keys
 
