@@ -17,7 +17,7 @@ Custom shortcuts:
 - `Super+Return` launches Alacritty
 - `Super+b` launches Firefox
 - `Super+f` opens Nautilus in the home folder.
-- `Super+F4` closes the active window on any keyboard (also keeps `Alt+F4`).
+- `Super+Q` closes the active window on any keyboard (also keeps `Alt+F4`).
 
 More at reddit: https://www.reddit.com/r/programming/comments/9zo70o/nnn_v21_released_a_terminal_file_manager_for
 and in Luke's video: https://www.youtube.com/watch?v=U2n5aGqou9E

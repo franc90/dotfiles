@@ -57,7 +57,6 @@ set_binding "$FIREFOX_PATH" "Firefox" "firefox" "<Super>b"
 set_binding "$FILES_PATH" "Files" "nautilus --new-window \"$HOME\"" "<Super>f"
 set_binding "$WALLPAPER_PATH" "Change wallpaper" "$HOME/.local/bin/changeWallpaper" "<Super>w"
 
-# Extend GNOME's close-window shortcuts while preserving existing bindings.
 current_close_bindings="$(gsettings get org.gnome.desktop.wm.keybindings close)"
-updated_close_bindings="$(add_binding_value "$current_close_bindings" "<Super>F4")"
+updated_close_bindings="$(add_binding_value "$current_close_bindings" "<Super>q")"
 gsettings set org.gnome.desktop.wm.keybindings close "$updated_close_bindings"
